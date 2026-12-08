@@ -331,7 +331,14 @@ function App() {
 
   return (
     <div className="app-shell">
-      <aside className={`sidebar ${mobileMenu ? "sidebar-open" : ""}`}>
+      <a className="skip-link" href="#main-content">
+        Skip to main content
+      </a>
+      <aside
+        id="workspace-sidebar"
+        className={`sidebar ${mobileMenu ? "sidebar-open" : ""}`}
+        aria-label="Campus workspace"
+      >
         <button
           className="brand"
           onClick={() => selectPage("overview")}
@@ -359,6 +366,7 @@ function App() {
               key={key}
               className={`nav-link ${page === key ? "nav-active" : ""}`}
               onClick={() => selectPage(key)}
+              aria-current={page === key ? "page" : undefined}
             >
               <Icon size={16} strokeWidth={1.8} />
               <span>{label}</span>
@@ -372,7 +380,7 @@ function App() {
           OPEN CASES{" "}
           <span>{lostReports.length.toString().padStart(2, "0")}</span>
         </div>
-        <div className="case-links">
+        <nav className="case-links" aria-label="Open lost reports">
           {lostReports.slice(0, 4).map((report, index) => (
             <button
               key={report.id}
@@ -390,7 +398,7 @@ function App() {
               <ChevronRight size={13} />
             </button>
           ))}
-        </div>
+        </nav>
         <div className="sidebar-bottom">
           <div className="privacy-status">
             <span className="privacy-pulse" />
@@ -403,6 +411,7 @@ function App() {
           <button
             className="nav-link settings-link"
             onClick={() => selectPage("settings")}
+            aria-current={page === "settings" ? "page" : undefined}
           >
             <ShieldCheck size={16} />
             <span>System settings</span>
@@ -418,11 +427,13 @@ function App() {
         </div>
       </aside>
 
-      <main className="main-panel">
+      <main id="main-content" className="main-panel" tabIndex={-1}>
         <header className="topbar">
           <button
             className="icon-button mobile-menu-button"
-            aria-label="Open menu"
+            aria-label={mobileMenu ? "Close menu" : "Open menu"}
+            aria-expanded={mobileMenu}
+            aria-controls="workspace-sidebar"
             onClick={() => setMobileMenu(!mobileMenu)}
           >
             <Menu size={19} />
@@ -587,7 +598,10 @@ function Overview({
         <div>
           <div className="eyebrow">
             <span className="eyebrow-mark" /> MONDAY, DECEMBER 08, 2026{" "}
-            <span className="heading-separator">/</span> NORTHFIELD
+            <span className="heading-separator" aria-hidden="true">
+              /
+            </span>{" "}
+            NORTHFIELD
           </div>
           <h1>
             Good morning, Alex<span className="heading-comma">.</span>
@@ -633,7 +647,7 @@ function Overview({
       <div className="section-label">
         <span>THE CASEBOARD</span>
         <span className="section-rule" />
-        <span>01 — 03</span>
+        <span aria-hidden="true">01 — 03</span>
       </div>
       <section className="feature-case">
         <div
@@ -707,7 +721,7 @@ function Overview({
             </button>
           </div>
         </div>
-        <div className="feature-index">
+        <div className="feature-index" aria-hidden="true">
           <span>01</span>
           <span className="index-line" />
           <span>03</span>
@@ -887,7 +901,10 @@ function InvestigationRoom({
         <div>
           <div className="eyebrow">
             <span className="eyebrow-mark" /> INVESTIGATION ROOM{" "}
-            <span className="heading-separator">/</span> CASE FILE
+            <span className="heading-separator" aria-hidden="true">
+              /
+            </span>{" "}
+            CASE FILE
           </div>
           <h1>
             Follow the evidence<span className="heading-comma">.</span>
@@ -1131,7 +1148,10 @@ function ObjectPanel({
           >
             <ObjectIcon category={report.category} />
             {report.imageUrl && (
-              <img src={report.imageUrl} alt="Submitted item" />
+              <img
+                src={report.imageUrl}
+                alt={`${report.color} ${report.category} photo`}
+              />
             )}
           </div>
           <div className="object-panel-title">
@@ -1229,6 +1249,7 @@ function EvidenceGraph({
   return (
     <div
       className="graph-canvas"
+      role="group"
       aria-label="Evidence graph connecting candidate and evidence types"
     >
       <svg
@@ -1365,7 +1386,10 @@ function ReportsPage({
         <div>
           <div className="eyebrow">
             <span className="eyebrow-mark" /> CAMPUS INTAKE{" "}
-            <span className="heading-separator">/</span> REPORTS
+            <span className="heading-separator" aria-hidden="true">
+              /
+            </span>{" "}
+            REPORTS
           </div>
           <h1>
             Every report matters<span className="heading-comma">.</span>
@@ -1393,50 +1417,90 @@ function ReportsPage({
             </button>
           )}
         </label>
-        <span className="report-total">{reports.length} PUBLIC REPORTS</span>
+        <span className="report-total" aria-live="polite" aria-atomic="true">
+          {reports.length} PUBLIC REPORTS
+        </span>
       </div>
-      <div className="reports-table">
-        <div className="table-header">
-          <span>ITEM / DESCRIPTION</span>
-          <span>STATUS</span>
-          <span>LOCATION</span>
-          <span>REPORTED</span>
-          <span>CLASSIFICATION</span>
-        </div>
-        {reports.map((report, index) => (
-          <button
-            className="report-row"
-            key={report.id}
-            onClick={() => report.kind === "lost" && onInvestigate(report.id)}
-          >
-            <span className="table-item">
-              <span className={`item-thumb thumb-${index % 4}`}>
-                <ObjectIcon category={report.category} />
-              </span>
-              <span>
-                <strong>
-                  {report.color} {report.category}
-                </strong>
-                <small>{report.description}</small>
-              </span>
-            </span>
-            <span>
-              <i className={`status-mark ${report.kind}`} />
-              {report.kind === "lost" ? "Looking for" : "In custody"}
-            </span>
-            <span>
-              <MapPin size={12} />
-              {report.location}
-            </span>
-            <span>{new Date(report.occurredAt).toLocaleDateString()}</span>
-            <span className="class-tag">
-              {report.demo ? "DEMO RECORD" : "CAMPUS REPORT"}
-            </span>
-          </button>
-        ))}
-        {!reports.length && (
-          <div className="empty-table">No reports match that search.</div>
-        )}
+      <div
+        className="reports-table"
+        role="region"
+        aria-label="Public reports"
+        tabIndex={0}
+      >
+        <table>
+          <caption className="sr-only">Public lost-and-found reports</caption>
+          <thead>
+            <tr className="table-header">
+              <th scope="col">Item / description</th>
+              <th scope="col">Status</th>
+              <th scope="col">Location</th>
+              <th scope="col">Reported</th>
+              <th scope="col">Classification</th>
+            </tr>
+          </thead>
+          <tbody>
+            {reports.map((report, index) => (
+              <tr className="report-row" key={report.id}>
+                <th scope="row" className="report-item-cell">
+                  <div className="table-item">
+                    <span className={`item-thumb thumb-${index % 4}`}>
+                      <ObjectIcon category={report.category} />
+                    </span>
+                    {report.kind === "lost" ? (
+                      <button
+                        className="table-item-action"
+                        type="button"
+                        onClick={() => onInvestigate(report.id)}
+                      >
+                        <strong>
+                          {report.color} {report.category}
+                        </strong>
+                        <small>{report.description}</small>
+                      </button>
+                    ) : (
+                      <span className="table-item-copy">
+                        <strong>
+                          {report.color} {report.category}
+                        </strong>
+                        <small>{report.description}</small>
+                      </span>
+                    )}
+                  </div>
+                </th>
+                <td>
+                  <span className="status-label">
+                    <i
+                      className={`status-mark ${report.kind}`}
+                      aria-hidden="true"
+                    />
+                    {report.kind === "lost" ? "Looking for" : "In custody"}
+                  </span>
+                </td>
+                <td>
+                  <span className="location-label">
+                    <MapPin size={12} aria-hidden="true" />
+                    {report.location}
+                  </span>
+                </td>
+                <td>
+                  <time dateTime={report.occurredAt}>
+                    {new Date(report.occurredAt).toLocaleDateString()}
+                  </time>
+                </td>
+                <td className="class-tag">
+                  {report.demo ? "Demo record" : "Campus report"}
+                </td>
+              </tr>
+            ))}
+            {!reports.length && (
+              <tr>
+                <td className="empty-table" colSpan={5}>
+                  No reports match that search.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
       </div>
       <div className="privacy-footnote">
         <LockKeyhole size={13} />
@@ -1499,7 +1563,10 @@ function EvaluationPage({ metrics }: { metrics: Metrics | null }) {
         <div>
           <div className="eyebrow">
             <span className="eyebrow-mark" /> MODEL ACCOUNTABILITY{" "}
-            <span className="heading-separator">/</span> LAB 01
+            <span className="heading-separator" aria-hidden="true">
+              /
+            </span>{" "}
+            LAB 01
           </div>
           <h1>
             Show your working<span className="heading-comma">.</span>
@@ -1529,39 +1596,56 @@ function EvaluationPage({ metrics }: { metrics: Metrics | null }) {
           </div>
         ))}
       </div>
-      <div className="eval-comparison">
+      <section className="eval-comparison" aria-labelledby="comparison-title">
         <div className="eval-section-title">
           <div>
             <span className="eyebrow">THE BASELINE CHECK</span>
-            <h3>Same cases. Different evidence.</h3>
+            <h3 id="comparison-title">Same cases. Different evidence.</h3>
           </div>
           <span className="score-disclaimer">
             Heuristic scores ≠ probabilities
           </span>
         </div>
-        <div className="comparison-head">
-          <span>LABELED CANDIDATE PAIR</span>
-          <span>GROUND TRUTH</span>
-          <span>KEYWORD BASELINE</span>
-          <span>TRACE EVIDENCE</span>
-        </div>
-        {metrics.pairs.map((pair, index) => (
-          <div className="comparison-row" key={`${pair.label}-${index}`}>
-            <span>
-              <i
-                className={`pair-mark ${pair.expected ? "pair-positive" : "pair-negative"}`}
-              />
-              {pair.label}
-            </span>
-            <span
-              className={pair.expected ? "truth-positive" : "truth-negative"}
-            >
-              {pair.expected ? "MATCH" : "NON-MATCH"}
-            </span>
-            <ScoreBar score={pair.baseline} />
-            <ScoreBar score={pair.trace} />
-          </div>
-        ))}
+        <table className="comparison-table">
+          <caption className="sr-only">
+            Labeled candidate pairs and heuristic scores for the baseline and
+            TRACE.
+          </caption>
+          <thead>
+            <tr className="comparison-head">
+              <th scope="col">Labeled candidate pair</th>
+              <th scope="col">Ground truth</th>
+              <th scope="col">Keyword baseline</th>
+              <th scope="col">TRACE evidence</th>
+            </tr>
+          </thead>
+          <tbody>
+            {metrics.pairs.map((pair, index) => (
+              <tr className="comparison-row" key={`${pair.label}-${index}`}>
+                <th scope="row">
+                  <i
+                    className={`pair-mark ${pair.expected ? "pair-positive" : "pair-negative"}`}
+                    aria-hidden="true"
+                  />
+                  {pair.label}
+                </th>
+                <td
+                  className={
+                    pair.expected ? "truth-positive" : "truth-negative"
+                  }
+                >
+                  {pair.expected ? "Match" : "Non-match"}
+                </td>
+                <td>
+                  <ScoreBar score={pair.baseline} />
+                </td>
+                <td>
+                  <ScoreBar score={pair.trace} />
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
         <div className="baseline-note">
           <ArrowDownRight size={16} />
           <span>
@@ -1571,7 +1655,7 @@ function EvaluationPage({ metrics }: { metrics: Metrics | null }) {
             same labels. Counts are descriptive of this fixture only.
           </span>
         </div>
-      </div>
+      </section>
       <div className="calibration-callout">
         <span className="callout-shield">
           <ShieldCheck size={18} />
@@ -1591,10 +1675,13 @@ function EvaluationPage({ metrics }: { metrics: Metrics | null }) {
 function ScoreBar({ score }: { score: number }) {
   return (
     <span className="score-bar-cell">
-      <span className="score-bar">
+      <span className="score-bar" aria-hidden="true">
         <i style={{ width: `${score}%` }} />
       </span>
-      <b>{score}</b>
+      <b>
+        {score}
+        <span className="sr-only"> out of 100</span>
+      </b>
     </span>
   );
 }
@@ -1606,7 +1693,10 @@ function AgentsPage({ agents }: { agents: Agent[] }) {
         <div>
           <div className="eyebrow">
             <span className="eyebrow-mark" /> ORCHESTRATION{" "}
-            <span className="heading-separator">/</span> RUN LOG
+            <span className="heading-separator" aria-hidden="true">
+              /
+            </span>{" "}
+            RUN LOG
           </div>
           <h1>
             Every agent, accounted for<span className="heading-comma">.</span>
@@ -1703,7 +1793,10 @@ function SettingsPage({
         <div>
           <div className="eyebrow">
             <span className="eyebrow-mark" /> SYSTEM{" "}
-            <span className="heading-separator">/</span> CONFIGURATION
+            <span className="heading-separator" aria-hidden="true">
+              /
+            </span>{" "}
+            CONFIGURATION
           </div>
           <h1>
             Honest by design<span className="heading-comma">.</span>
@@ -1842,7 +1935,10 @@ function RecoveryPage({
         <div>
           <div className="eyebrow">
             <span className="eyebrow-mark" /> SAFE HANDOVER{" "}
-            <span className="heading-separator">/</span> RECOVERY DESK
+            <span className="heading-separator" aria-hidden="true">
+              /
+            </span>{" "}
+            RECOVERY DESK
           </div>
           <h1>
             Return it with care<span className="heading-comma">.</span>
