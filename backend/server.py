@@ -17,11 +17,12 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
 from backend.engine import baseline_rank, rank_candidate
+from backend.storage import open_store
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get("TRACE_DATA_DIR", ROOT / ".data"))
@@ -46,12 +47,13 @@ def connect():
 
 @contextmanager
 def database():
-    connection = connect()
-    try:
-        with connection:
-            yield connection
-    finally:
-        connection.close()
+    with open_store(
+        DB_PATH,
+        UPLOAD_DIR,
+        os.environ.get("MONGODB_URI", "").strip(),
+        os.environ.get("MONGODB_DATABASE", "trace").strip() or "trace",
+    ) as store:
+        yield store
 
 
 def iso_now():
@@ -74,38 +76,11 @@ def _answer_matches(value, stored):
 
 
 def init_db():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     with DB_LOCK, database() as db:
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS reports (
-                id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('lost','found')),
-                category TEXT NOT NULL, color TEXT NOT NULL, description TEXT NOT NULL,
-                location TEXT NOT NULL, occurred_at TEXT NOT NULL, image_url TEXT,
-                image_public INTEGER NOT NULL DEFAULT 0,
-                demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS private_details (
-                report_id TEXT PRIMARY KEY REFERENCES reports(id) ON DELETE CASCADE,
-                distinctive TEXT NOT NULL DEFAULT '', question TEXT NOT NULL DEFAULT '',
-                answer_hash TEXT NOT NULL DEFAULT '', dna_json TEXT NOT NULL DEFAULT '{}'
-            );
-            CREATE TABLE IF NOT EXISTS claims (
-                id TEXT PRIMARY KEY, lost_id TEXT NOT NULL, found_id TEXT NOT NULL,
-                status TEXT NOT NULL, created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS agent_runs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL,
-                status TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS rate_limits (
-                token TEXT PRIMARY KEY, attempts INTEGER NOT NULL, window_start REAL NOT NULL
-            );
-        """)
-        report_columns = {row[1] for row in db.execute("PRAGMA table_info(reports)")}
-        if "image_public" not in report_columns:
-            db.execute("ALTER TABLE reports ADD COLUMN image_public INTEGER NOT NULL DEFAULT 0")
-        if db.execute("SELECT COUNT(*) FROM reports WHERE demo=1").fetchone()[0] == 0:
+        db.initialize()
+        mongo_uri = os.environ.get("MONGODB_URI", "").strip()
+        demo_default = "false" if mongo_uri else "true"
+        if db.count_demo() == 0 and os.environ.get("TRACE_ENABLE_DEMO", demo_default).lower() == "true":
             seed_demo(db)
 
 
@@ -127,10 +102,10 @@ def seed_demo(db):
     ]
     for (rid, kind, category, color, description, location, hours, distinctive, question, answer) in seed:
         when = (now.replace(microsecond=0) + timedelta(hours=hours)).isoformat()
-        db.execute("INSERT INTO reports (id,kind,category,color,description,location,occurred_at,image_url,image_public,demo,created_at) VALUES (?,?,?,?,?,?,?,NULL,0,1,?)", (rid, kind, category, color, description, location, when, iso_now()))
-        db.execute("INSERT INTO private_details VALUES (?,?,?,?,?)", (rid, distinctive, question, _answer_hash(answer), json.dumps({"category": category, "color": color, "shape": "compact" if category == "wallet" else "standard", "texture": "woven" if category == "wallet" else "smooth", "observed": [category, color], "inferred": [], "uncertain": ["material"]})))
+        db.put_report({"id": rid, "kind": kind, "category": category, "color": color, "description": description, "location": location, "occurred_at": when, "image_url": None, "image_public": False, "demo": True, "created_at": iso_now()})
+        db.put_private(rid, {"distinctive": distinctive, "question": question, "answer_hash": _answer_hash(answer), "dna": {"category": category, "color": color, "shape": "compact" if category == "wallet" else "standard", "texture": "woven" if category == "wallet" else "smooth", "observed": [category, color], "inferred": [], "uncertain": ["material"]}})
     for name, summary in [("Supervisor", "Queued the wallet and notebook investigations"), ("Candidate retrieval", "Prefiltered 6 plausible found reports"), ("Evidence analyst", "Built evidence for the leading wallet candidates"), ("Contradiction detective", "Flagged a protected-detail conflict on the near-match")]:
-        db.execute("INSERT INTO agent_runs(agent,status,summary,created_at) VALUES (?,?,?,?)", (name, "complete", summary, iso_now()))
+        db.add_agent(name, "complete", summary, iso_now())
 
 
 def row_public(row):
@@ -138,30 +113,20 @@ def row_public(row):
 
 
 def report_private(db, report_id):
-    row = db.execute("SELECT * FROM private_details WHERE report_id=?", (report_id,)).fetchone()
-    if not row:
-        return {}
-    return {"distinctive": row["distinctive"], "question": row["question"], "answerHash": row["answer_hash"], "dna": json.loads(row["dna_json"] or "{}")}
+    return db.private_details(report_id)
 
 
 def reports(db, kind=None):
-    query = "SELECT * FROM reports"
-    args = ()
-    if kind in ("lost", "found"):
-        query += " WHERE kind=?"
-        args = (kind,)
-    query += " ORDER BY created_at DESC"
-    return [row_public(row) for row in db.execute(query, args)]
+    return [row_public(row) for row in db.list_reports(kind)]
 
 
 def get_report(db, report_id):
-    row = db.execute("SELECT * FROM reports WHERE id=?", (report_id,)).fetchone()
+    row = db.report_record(report_id)
     return row_public(row) if row else None
 
 
 def record_agent(db, agent, status, summary):
-    db.execute("INSERT INTO agent_runs(agent,status,summary,created_at) VALUES (?,?,?,?)", (agent, status, summary, iso_now()))
-    db.execute("DELETE FROM agent_runs WHERE id NOT IN (SELECT id FROM agent_runs ORDER BY id DESC LIMIT 200)")
+    db.add_agent(agent, status, summary, iso_now())
 
 
 def investigate(db, lost_id):
@@ -318,38 +283,77 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Expected a JSON object")
         return data
 
+    def serve_frontend(self, request_path):
+        build_dir = (ROOT / "dist").resolve()
+        path = unquote(request_path)
+        candidate = (build_dir / path.lstrip("/")).resolve()
+        if build_dir not in candidate.parents and candidate != build_dir:
+            self.send_json(404, {"error": "Not found"})
+            return
+        if path in ("", "/") or not candidate.is_file():
+            if Path(path).suffix:
+                self.send_json(404, {"error": "Not found"})
+                return
+            candidate = build_dir / "index.html"
+        if not candidate.is_file():
+            self.send_json(503, {"error": "Frontend build is missing. Run npm run build."})
+            return
+        payload = candidate.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(candidate.name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-cache" if candidate.name == "index.html" else "public, max-age=31536000, immutable")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):
+        try:
+            self._do_get()
+        except ValueError as exc:
+            self.send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            print(f"TRACE request failed: {type(exc).__name__}")
+            self.send_json(503, {"error": "TRACE backend is unavailable. Check its database configuration and logs."})
+
+    def _do_get(self):
         parsed = urlparse(self.path)
         if parsed.path.startswith("/uploads/"):
             name = Path(parsed.path.removeprefix("/uploads/")).name
-            target = UPLOAD_DIR / name
-            if target.is_file() and target.resolve().parent == UPLOAD_DIR.resolve():
-                with DB_LOCK, database() as db:
-                    public_image = db.execute("SELECT 1 FROM reports WHERE image_url=? AND image_public=1", (f"/uploads/{name}",)).fetchone()
-                if not public_image:
-                    self.send_json(404, {"error": "Not found"})
-                    return
-                content = target.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Length", str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
+            with DB_LOCK, database() as db:
+                image_url = f"/uploads/{name}"
+                image = db.load_image(name) if db.public_image_exists(image_url) else None
+            if not image:
+                self.send_json(404, {"error": "Not found"})
                 return
-            self.send_json(404, {"error": "Not found"})
+            content, content_type = image
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
+        if not parsed.path.startswith("/api/"):
+            self.serve_frontend(parsed.path)
             return
         with DB_LOCK, database() as db:
             if parsed.path == "/api/health":
-                value = {"ok": True, "mode": "gemini" if os.environ.get("GEMINI_API_KEY") else "local-demo"}
+                value = {
+                    "ok": True,
+                    "mode": "gemini" if os.environ.get("GEMINI_API_KEY") else "local-demo",
+                    "storage": "mongodb" if os.environ.get("MONGODB_URI", "").strip() else "sqlite",
+                }
             elif parsed.path == "/api/reports":
                 kind = parse_qs(parsed.query).get("kind", [None])[0]
                 value = {"reports": reports(db, kind)}
             elif parsed.path == "/api/dashboard":
                 all_reports = reports(db)
                 lost_items = [r for r in all_reports if r["kind"] == "lost"]
-                active_claims = [dict(row) for row in db.execute("SELECT id,lost_id,found_id,status,created_at FROM claims ORDER BY created_at DESC")]
-                value = {"reports": all_reports, "claims": active_claims, "agents": [dict(row) for row in db.execute("SELECT agent,status,summary,created_at FROM agent_runs ORDER BY id DESC LIMIT 12")], "counts": {"lost": sum(r["kind"] == "lost" for r in all_reports), "found": sum(r["kind"] == "found" for r in all_reports), "recovered": sum(c["status"] == "recovered" for c in active_claims)}, "featuredLostId": "demo-lost-wallet" if any(r["id"] == "demo-lost-wallet" for r in lost_items) else (lost_items[0]["id"] if lost_items else None)}
+                active_claims = db.list_claims()
+                value = {"reports": all_reports, "claims": active_claims, "agents": db.list_agents(), "counts": {"lost": sum(r["kind"] == "lost" for r in all_reports), "found": sum(r["kind"] == "found" for r in all_reports), "recovered": sum(c["status"] == "recovered" for c in active_claims)}, "featuredLostId": "demo-lost-wallet" if any(r["id"] == "demo-lost-wallet" for r in lost_items) else (lost_items[0]["id"] if lost_items else None)}
             elif parsed.path == "/api/matches":
                 lost_id = parse_qs(parsed.query).get("lost_id", [""])[0]
                 value = investigate(db, lost_id)
@@ -389,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": str(exc)})
         except ValueError as exc:
             self.send_json(400, {"error": str(exc)})
-        except (sqlite3.Error, OSError, KeyError) as exc:
+        except Exception as exc:
             print(f"TRACE request failed: {type(exc).__name__}")
             self.send_json(500, {"error": "Request could not be completed. Please try again."})
 
@@ -423,13 +427,14 @@ class Handler(BaseHTTPRequestHandler):
         image_url = None
         dna = {"category": category, "colors": [color] if color else [], "observed": [category, color] if color else [category], "inferred": [], "uncertain": ["material", "brand"]}
         if image:
-            image_url = "/uploads/" + uuid.uuid4().hex + {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[mime]
-            (UPLOAD_DIR / Path(image_url).name).write_bytes(image)
+            image_name = uuid.uuid4().hex + {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[mime]
+            image_url = "/uploads/" + image_name
+            db.save_image(image_name, image, mime)
             dna = analyze_image(image, mime, description)
         rid = str(uuid.uuid4())
-        db.execute("INSERT INTO reports (id,kind,category,color,description,location,occurred_at,image_url,image_public,demo,created_at) VALUES (?,?,?,?,?,?,?,?,?,0,?)", (rid, kind, category, color, description, location, when, image_url, int(bool(image and share_image)), iso_now()))
-        db.execute("INSERT INTO private_details VALUES (?,?,?,?,?)", (rid, distinctive, question, _answer_hash(answer), json.dumps(dna)))
-        db.execute("INSERT INTO agent_runs(agent,status,summary,created_at) VALUES (?,?,?,?)", ("Vision agent", "complete" if image else "skipped", "Extracted object attributes" if image else "No photo provided; visual extraction skipped", iso_now()))
+        db.put_report({"id": rid, "kind": kind, "category": category, "color": color, "description": description, "location": location, "occurred_at": when, "image_url": image_url, "image_public": bool(image and share_image), "demo": False, "created_at": iso_now()})
+        db.put_private(rid, {"distinctive": distinctive, "question": question, "answer_hash": _answer_hash(answer), "dna": dna})
+        db.add_agent("Vision agent", "complete" if image else "skipped", "Extracted object attributes" if image else "No photo provided; visual extraction skipped", iso_now())
         return {"report": get_report(db, rid), "dna": dna, "privacy": "Ownership clues and verification answers are not included in this response."}
 
     def create_claim(self, db, data):
@@ -440,13 +445,13 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Choose a valid lost report and found item.")
         token = hashlib.sha256((self.client_address[0] + lost_id).encode()).hexdigest()
         now = time.time()
-        row = db.execute("SELECT attempts,window_start FROM rate_limits WHERE token=?", (token,)).fetchone()
+        row = db.rate_limit(token)
         if row and now - row["window_start"] < 900 and row["attempts"] >= 5:
             raise RateLimitError("Too many verification attempts. Try again in 15 minutes.")
         detail = report_private(db, lost_id)
         if not detail.get("answerHash") or not _answer_matches(answer, detail["answerHash"]):
             attempts = row["attempts"] + 1 if row and now - row["window_start"] < 900 else 1
-            db.execute("INSERT OR REPLACE INTO rate_limits VALUES (?,?,?)", (token, attempts, row["window_start"] if row and now - row["window_start"] < 900 else now))
+            db.set_rate_limit(token, attempts, row["window_start"] if row and now - row["window_start"] < 900 else now)
             self.add_agent(db, "Verification agent", "blocked", "Ownership response did not match")
             db.commit()
             raise ValueError("That answer does not match. No private details were revealed.")
@@ -454,16 +459,16 @@ class Handler(BaseHTTPRequestHandler):
         if result["score"] < 48 or any(item["severity"] == "hard" for item in result["contradictory"]):
             raise ValueError("This candidate needs further review before an ownership claim can be opened.")
         claim_id = str(uuid.uuid4())
-        db.execute("INSERT INTO claims VALUES (?,?,?,?,?)", (claim_id, lost_id, found_id, "pending_human_review", iso_now()))
+        db.put_claim({"id": claim_id, "lost_id": lost_id, "found_id": found_id, "status": "pending_human_review", "created_at": iso_now()})
         self.add_agent(db, "Verification agent", "complete", "Private answer validated; item remains locked for human review")
         self.add_agent(db, "Recovery coordinator", "queued", "Waiting for authorized human approval")
         return {"claim": {"id": claim_id, "lostId": lost_id, "foundId": found_id, "status": "pending_human_review"}, "verified": True, "humanApprovalRequired": True, "message": "Ownership detail verified. A staff member must approve the handover."}
 
     def add_agent(self, db, name, status, summary):
-        db.execute("INSERT INTO agent_runs(agent,status,summary,created_at) VALUES (?,?,?,?)", (name, status, summary, iso_now()))
+        db.add_agent(name, status, summary, iso_now())
 
     def update_claim(self, db, claim_id, action, data):
-        claim = db.execute("SELECT * FROM claims WHERE id=?", (claim_id,)).fetchone()
+        claim = db.claim(claim_id)
         if not claim:
             raise ValueError("Recovery record not found.")
         if action == "approve":
@@ -478,13 +483,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("A staff-approved handover is required first.")
             status = "recovered"
             self.add_agent(db, "Recovery coordinator", "complete", "Both parties confirmed the item was returned")
-        db.execute("UPDATE claims SET status=? WHERE id=?", (status, claim_id))
+        db.update_claim(claim_id, status)
         return {"claim": {"id": claim_id, "lostId": claim["lost_id"], "foundId": claim["found_id"], "status": status}}
 
 
 def main():
+    mongo_uri = os.environ.get("MONGODB_URI", "").strip()
+    if os.environ.get("TRACE_REQUIRE_MONGODB", "false").lower() == "true" and not mongo_uri:
+        raise RuntimeError("MONGODB_URI is required for this deployment.")
     init_db()
-    address = (os.environ.get("TRACE_HOST", "127.0.0.1"), int(os.environ.get("TRACE_PORT", "8000")))
+    default_host = "0.0.0.0" if os.environ.get("PORT") else "127.0.0.1"
+    address = (os.environ.get("TRACE_HOST", default_host), int(os.environ.get("PORT", os.environ.get("TRACE_PORT", "8000"))))
     server = ThreadingHTTPServer(address, Handler)
     print(f"TRACE API ready at http://{address[0]}:{address[1]} ({'Gemini enabled' if os.environ.get('GEMINI_API_KEY') else 'local demo'})")
     try:

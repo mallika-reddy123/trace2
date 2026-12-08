@@ -4,30 +4,17 @@ services:
     runtime: python
     buildCommand: npm ci && npm run build && pip install -r requirements.txt
     startCommand: python -m backend.server
+    healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
         value: 3.13.1
       - key: TRACE_HOST
         value: 0.0.0.0
+      - key: TRACE_REQUIRE_MONGODB
+        value: "true"
       - key: TRACE_ENABLE_DEMO
-        value: "false"
+        value: "true"
       - key: MONGODB_DATABASE
         value: trace
-      - key: SMTP_PORT
-        value: "587"
       - key: MONGODB_URI
-        sync: false
-      - key: TRACE_AUTH_SECRET
-        sync: false
-      - key: TRACE_ALLOWED_EMAIL_DOMAINS
-        sync: false
-      - key: SMTP_HOST
-        sync: false
-      - key: SMTP_USERNAME
-        sync: false
-      - key: SMTP_PASSWORD
-        sync: false
-      - key: SMTP_FROM
-        sync: false
-      - key: VITE_ALLOWED_EMAIL_DOMAINS
         sync: false

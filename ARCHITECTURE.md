@@ -1,45 +1,33 @@
 # TRACE Architecture
 
-## Production pilot request path
+## Render Request Path
 
 ```text
 Browser
-  -> Supabase Auth email/password session
-  -> same-origin Render service (React build + Python API)
-  -> API validates Supabase JWT with the project's JWKS
-  -> Supabase Postgres (server-only connection; RLS enabled, client roles revoked)
-  -> private Supabase Storage bucket (server-side service role)
+  -> Render web service (built React/Vite assets + Python HTTP API)
+  -> API selects MongoDB when MONGODB_URI is configured
+  -> Atlas collections: reports, private_details, claims, agent_runs, rate_limits, images
 ```
 
-The browser receives only the Supabase public client key. It sends its short-lived access token as a bearer token to the API. The backend validates token signature, issuer, audience, expiry, and email-domain allowlist before reading application data. Staff membership is looked up in the server-only `staff_users` table; editable user metadata is not an authorization source.
+The API binds to Render's `PORT`. `TRACE_REQUIRE_MONGODB=true` makes startup fail rather than silently using ephemeral SQLite when MongoDB is absent. Local development and deterministic tests use SQLite by default. The `MONGODB_URI` is read only from the server process environment.
 
-## Data ownership and access
+## Storage Responsibilities
 
-- `reports.owner_user_id` binds each lost or found report to the authenticated user who submitted it. Report descriptions are visible to signed-in campus users; private clue text and verifier hashes are stored separately and never serialized.
-- Only the lost-report owner or staff may request its ownership challenge or candidate investigation. Claim creation requires the same owner and a compatible found report.
-- `claims.owner_user_id` scopes claimant-visible recovery status. Staff can review all claims and are the only accounts permitted to approve or complete a handover.
-- `agent_runs.user_id` scopes activity summaries; summaries must not contain answers or private clues.
-- `staff_users` is populated by an administrator in Supabase SQL Editor. Do not grant the browser roles access to this table.
-- Public photo access requires explicit report consent. The bucket remains private; the API issues time-limited signed URLs only to permitted viewers.
+- `reports` contain public report fields plus a photo-sharing flag.
+- `private_details` isolate distinctive clues, question text, salted answer verifier, and Object DNA.
+- `claims` track verification and handover state.
+- `agent_runs` store privacy-safe execution summaries.
+- `rate_limits` track failed verification windows.
+- `images` hold bounded binary image data; API routes serve it only when the corresponding report opted into photo sharing.
 
-The backend creates the application tables on startup, enables Postgres row-level security, and revokes direct `anon`/`authenticated` table access. The API uses a server-side Postgres connection, so client traffic must never receive its credentials. The local SQLite database is only retained as a test adapter; production startup requires `DATABASE_URL` and never seeds demo records.
+The Mongo adapter creates indexes and uses Atlas persistence. The SQLite adapter mirrors the same operations for local development. The API serializer excludes private fields, but the service has no user authentication or authorization: anyone reaching it can access the public demo endpoints and invoke state-changing workflows.
 
-## Authentication
+## Matching and Recovery
 
-Supabase Auth handles passwords, email confirmation, session refresh, and password recovery. The frontend uses `@supabase/supabase-js`; the Python API verifies asymmetric Supabase tokens with PyJWT and the Supabase JWKS endpoint. Only configured email domains are accepted. Email confirmation must stay enabled in the Supabase project.
+The candidate ranker combines category, color, description, location, time, and protected-detail evidence. Scores are heuristic, bounded values, not probabilities. Hard category and impossible temporal contradictions are capped below the review threshold. A successful answer creates a pending claim; the API workflow requires an approval flag before completion, but there is no authenticated staff identity check. That workflow must not be trusted for real property handovers.
 
-Staff verification is server-side: `staff_users.user_id` is matched against the verified JWT subject. A request body flag or `user_metadata` value cannot grant staff access. The Render API keeps the Supabase service role key and database URL out of the browser.
+Gemini is optional and called server-side only for uploaded photos. Parsed Object DNA is type-checked and bounded. Without a Gemini key, local fallback remains available.
 
-## Storage and deployment
+## Demo Deployment Boundary
 
-The one-service Render Blueprint builds Vite and serves `dist/` from the Python API so UI and API share an origin. Postgres and images are persisted in Supabase; the API signs Storage URLs for one hour. Create the bucket as private with the documented size/type limits. Configure backups and retention independently in Supabase.
-
-Required deployment configuration is listed in `.env.example` and documented in `README.md`. `TRACE_ENABLE_DEMO` defaults off; synthetic metrics are unavailable in the live UI. The `/api/health` route is an unauthenticated liveness check only, not a database or dependency readiness guarantee.
-
-## Workflow boundaries
-
-Evidence scores are deterministic heuristics, not probabilities or decisions. A verified private answer opens a pending claim; an authorized staff account must approve it and record completion. Gemini image analysis is optional, external processing, and should remain disabled unless the institution approves its use and consent flow.
-
-## Pilot limitations
-
-This architecture is a technical baseline for a supervised pilot, not a production security certification. Institutional privacy/legal review, email delivery, rate-limit/abuse monitoring, backup restoration, storage deletion/retention, support, and incident response remain operational requirements. The small synthetic fixture does not establish accuracy on real reports.
+The Render Blueprint builds the frontend and serves it with the API on the same origin. It requires `MONGODB_URI`, defaults to synthetic demo records, and exposes `/api/health` with the selected storage mode. MongoDB storage provides persistence, not access control. This deployment is for synthetic demonstration data only. Do not use real personal information until authentication, ownership checks, staff roles, retention controls, and a security review exist.

@@ -1,2 +1,2 @@
--r requirements.txt
 mongomock>=4.3,<5
+-r requirements.txt

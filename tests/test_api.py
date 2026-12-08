@@ -7,8 +7,10 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from unittest.mock import patch
+import mongomock
 
 from backend import server as app
+from backend.storage import MongoStore
 
 
 class ApiTests(unittest.TestCase):
@@ -88,7 +90,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertIsNone(private_result["report"]["imageUrl"])
         with app.database() as db:
-            private_url = db.execute("SELECT image_url FROM reports WHERE id=?", (private_result["report"]["id"],)).fetchone()[0]
+            private_url = db.report_record(private_result["report"]["id"])["image_url"]
         status, _ = self.request(private_url)
         self.assertEqual(status, 404)
 
@@ -129,6 +131,42 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(result["colors"], [])
         self.assertEqual(len(result["shape"]), 80)
         self.assertEqual(result["observed"], ["smooth"])
+
+    def test_frontend_and_client_routes_serve_the_spa_entrypoint(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "dist").mkdir()
+            (root / "dist" / "index.html").write_text("<!doctype html><div id='root'>TRACE</div>", encoding="utf-8")
+            with patch.object(app, "ROOT", root):
+                status, home = self.request("/")
+                self.assertEqual(status, 200)
+                self.assertIn(b"TRACE", home)
+                status, client_route = self.request("/reports")
+                self.assertEqual(status, 200)
+                self.assertIn(b"id='root'", client_route)
+
+    def test_mongodb_store_round_trips_reports_private_data_claims_and_images(self):
+        store = MongoStore(mongomock.MongoClient()["trace_test"])
+        store.initialize()
+        report = {"id": "report-1", "kind": "lost", "category": "wallet", "color": "green", "description": "Canvas wallet", "location": "Library", "occurred_at": "2026-12-08T10:00:00+00:00", "image_url": "/uploads/photo.png", "image_public": True, "demo": False, "created_at": "2026-12-08T10:00:00+00:00"}
+        store.put_report(report)
+        store.put_private("report-1", {"distinctive": "moon lining", "question": "What pattern?", "answer_hash": "salt$digest", "dna": {"category": "wallet"}})
+        self.assertEqual(store.report_record("report-1")["category"], "wallet")
+        self.assertEqual(store.private_details("report-1")["distinctive"], "moon lining")
+        self.assertEqual(len(store.list_reports("lost")), 1)
+
+        store.save_image("photo.png", b"image-bytes", "image/png")
+        self.assertTrue(store.public_image_exists("/uploads/photo.png"))
+        self.assertEqual(store.load_image("photo.png"), (b"image-bytes", "image/png"))
+
+        store.set_rate_limit("token", 2, 100.0)
+        self.assertEqual(store.rate_limit("token")["attempts"], 2)
+        claim = {"id": "claim-1", "lost_id": "report-1", "found_id": "found-1", "status": "pending_human_review", "created_at": "2026-12-08T10:00:00+00:00"}
+        store.put_claim(claim)
+        store.update_claim("claim-1", "ready_for_handover")
+        self.assertEqual(store.claim("claim-1")["status"], "ready_for_handover")
+        store.add_agent("Supervisor", "complete", "Ran investigation", "2026-12-08T10:00:00+00:00")
+        self.assertEqual(store.list_agents()[0]["agent"], "Supervisor")
 
 
 if __name__ == "__main__":

@@ -1,72 +1,40 @@
 # TRACE
 
-TRACE is a campus lost-and-found pilot. It uses Supabase email/password authentication, a Python API, Supabase Postgres, and a private Supabase Storage bucket. It is not an emergency service and its matching scores are heuristic evidence summaries, not identity proof or authorization to release property.
+TRACE is a lost-and-found investigation demo with a React/Vite interface and a Python API. It supports MongoDB Atlas for hosted persistence and SQLite for local development and tests. The same Python process serves the built frontend and API on Render.
 
-## Security boundaries
+Matching scores are heuristic evidence summaries, not probabilities, identity proof, or authorization to release property. Reports, claims, uploads, and the demo workflow do **not** have user authentication or staff authorization. Deploy only as a synthetic-data demo; do not enter real personal information.
 
-- Every application API route except `/api/health` requires a Supabase access token. The API validates its signature, issuer, audience, expiry, and approved email domain.
-- Report ownership is tied to the verified Supabase user ID. Only the owner or a staff account can open a private challenge or investigation for a lost report.
-- `staff_users` is server-controlled. Staff membership is granted manually by an administrator; only staff can approve or complete a handover.
-- Private clues and answer verifiers are never returned by report endpoints. Photo objects live in a private bucket; the API issues short-lived signed links only to the owner, staff, or authenticated users when the reporter explicitly shared the photo.
-- Database tables have row-level security enabled and no client roles granted. The backend connects with a server-only database credential.
-- Demo seeding and synthetic evaluation are disabled by default. The existing local `.data/` database is ignored and must never be copied into a real deployment.
+## Deploy on Render
 
-## Supabase setup
+The [render.yaml](render.yaml) Blueprint builds the frontend, installs the MongoDB driver, requires `MONGODB_URI`, and starts the Python API on Render's injected `PORT`.
 
-1. Create a Supabase project and configure Auth email/password sign-in. Keep email confirmation enabled, set a password minimum of at least 12 characters, and configure password recovery.
-2. Use an asymmetric JWT signing key supported by the Supabase JWKS endpoint (for example RS256 or ES256).
-3. Configure the Auth Site URL and allowed redirect URL to the eventual Render HTTPS origin.
-4. Create a **private** Storage bucket named `report-photos`, with a 2 MB limit and allowed MIME types `image/png`, `image/jpeg`, and `image/webp`. Do not add public access policies; uploads and signed URLs are issued by the backend.
-5. Copy the Supabase Postgres connection string for the Render service. Use SSL. A Supabase pooler connection is appropriate for a long-running Render service when a direct connection is not reachable.
-6. Configure `TRACE_ALLOWED_EMAIL_DOMAINS` and `VITE_ALLOWED_EMAIL_DOMAINS` to the same comma-separated, verified campus email domains (for example `university.edu`). The API fails closed when the server-side allowlist is empty.
+1. Rotate the MongoDB Atlas database user's password if its connection string has ever been pasted into chat, a commit, or a public page. Do not reuse the exposed password.
+2. In Atlas, create a database user with read/write access only to the `trace` database. In **Network Access**, allow the Render service's outbound IPs. For a temporary synthetic demo only, `0.0.0.0/0` can be used if Render's egress IP cannot be allowlisted; it permits connections from any IP, so use a strong new password and remove that rule after the demo. Do not use this shortcut for real personal data.
+3. Ensure the source, including `backend/storage.py` and this `render.yaml`, is pushed to the GitHub repository.
+4. In Render, choose **New → Blueprint**, connect the repository, and select this Blueprint. When prompted, enter the newly rotated Atlas connection string for `MONGODB_URI`. Enter it in Render's secret field only; never put it in source, `.env.example`, a `VITE_` variable, or a commit. Keep `MONGODB_DATABASE=trace` and `TRACE_REQUIRE_MONGODB=true`.
+5. Deploy. In the Render logs, confirm the service starts successfully. Open `https://<your-service>.onrender.com/api/health`; the response should include `"storage":"mongodb"`. Open the root URL to check the UI, then submit a synthetic report and confirm it persists after a service restart.
 
-## Render deployment
+Render may sleep an inactive free service, so the first request can take time. If MongoDB connection fails, check the URI, the rotated database user's password, Atlas Network Access, and Render logs. Do not paste the connection string into support chat or logs.
 
-The [render.yaml](render.yaml) Blueprint builds the frontend and serves it from the authenticated API on the same origin. This avoids a separate browser/API origin and avoids CORS configuration.
-
-1. Put this workspace in a private GitHub repository and connect that repository to Render.
-2. Create the Render service from the Blueprint. Set the prompted secret values:
-   - `DATABASE_URL`: Supabase Postgres connection string.
-   - `SUPABASE_URL`: project URL.
-   - `SUPABASE_SERVICE_ROLE_KEY`: server-only Supabase service role key. Never put it in a `VITE_` variable or browser code.
-   - `TRACE_ALLOWED_EMAIL_DOMAINS`: approved campus email domains.
-   - `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY`: public Supabase client configuration used at frontend build time.
-   - `VITE_ALLOWED_EMAIL_DOMAINS`: same domain list as the backend.
-3. Confirm `TRACE_ENABLE_DEMO=false` in Render. Set Auth email templates and redirect URLs to the deployed HTTPS origin.
-4. After the first successful startup creates the `staff_users` table, invite each staff member in Supabase Auth. Grant staff rights in the Supabase SQL Editor using that account's Auth user UUID:
-
-   ```sql
-   INSERT INTO public.staff_users (user_id, created_at)
-   VALUES ('<auth-user-uuid>', now()::text)
-   ON CONFLICT (user_id) DO NOTHING;
-   ```
-
-   Remove staff access with `DELETE FROM public.staff_users WHERE user_id = '<auth-user-uuid>';`.
-
-5. Before accepting reports, configure Supabase database backups, Storage retention, Auth email delivery, and the institution's incident/contact process. Verify health, account registration and recovery, role restrictions, image access, and backup restoration in a non-production project.
-
-The service refuses to start if database, Supabase server credentials, email-domain allowlist, or the built frontend are missing. No credentials are committed here. See [.env.example](.env.example) for variable names.
-
-## Local checks
+## Local Development
 
 ```powershell
-npm install
+npm ci
 npm test
 npm run build
+npm run api
 ```
 
-Tests use temporary SQLite databases and mocked identity/storage services; they do not prove that a live Supabase project or Render deployment is configured correctly. For local sign-in and API testing, supply the Supabase and database environment variables in the respective PowerShell process before starting Vite and the API.
+Run the Vite frontend separately with `npm run dev`. Without `MONGODB_URI`, the API uses local SQLite under `.data/`. To test MongoDB locally, set `MONGODB_URI` in the API terminal's environment; do not commit it. The ignored `.env.example` is documentation only; the app reads process environment variables directly.
 
-The browser message **“Authentication is not configured”** means the frontend build did not receive its two public Supabase settings. In the workspace root, create a local `.env.local` file (it is ignored by Git) with values from Supabase **Project Settings → API**:
+Gemini image analysis is optional. Configure `GEMINI_API_KEY` on the server only after reviewing external image processing and consent. The core demo works without it.
 
-```dotenv
-VITE_SUPABASE_URL=https://your-project.supabase.co
-VITE_SUPABASE_ANON_KEY=your-public-anon-key
-VITE_ALLOWED_EMAIL_DOMAINS=university.edu
-```
+## Verification
 
-Replace the example domain with the approved campus domain, then stop and restart `npm run dev`. These `VITE_` values are compiled into the browser build; they are public client configuration, not server secrets. Never place `SUPABASE_SERVICE_ROLE_KEY` or `DATABASE_URL` in `.env.local` as a `VITE_` variable. For Render, set the three frontend values in the service environment and redeploy so the frontend is rebuilt with them. A real Supabase project and its server-side credentials are required; there is no authentication bypass or demo fallback.
+`npm test` runs deterministic tests using temporary SQLite databases and a mocked MongoDB adapter; it does not prove that a live Atlas cluster or Render deployment is configured correctly. `npm run build` checks TypeScript and creates `dist/`.
 
-## Operational limits and review
+## Security and Limitations
 
-This code adds the technical baseline for a supervised pilot, not a certification of production safety. Before real personal information is accepted, the campus must review its privacy notice, consent, data-retention/deletion rules, access reviews, incident response, backup/restore, and applicable legal obligations. Disable Gemini until the institution has approved external image processing; its API key belongs only on the server. Matching is not calibrated on real cases and must never make the handover decision. Supabase, Render, email, and backup configuration must be tested with institution-owned accounts before launch.
+This is a public demonstration service, not a production campus system. It currently has no authentication, authorization, roles, or per-user ownership checks. Anyone who can reach the deployment can use its report and workflow endpoints. `TRACE_ENABLE_DEMO=true` seeds synthetic records; it does not secure the service. Keep the demo synthetic and temporary.
+
+MongoDB stores report, private-detail, claim, agent, rate-limit, and image records. Private fields are excluded from public report serializers, and photos are served only after explicit sharing consent. These controls do not replace authentication or access control. Before using real records, implement identity/role authorization, private database/network policies, backups and retention, incident response, institutional privacy review, and a security assessment. Human approval in this demo is a workflow state, not verified staff identity.
