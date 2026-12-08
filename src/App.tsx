@@ -120,37 +120,11 @@ type ReportForm = {
 };
 
 const api = async <T,>(url: string, init?: RequestInit): Promise<T> => {
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      ...init,
-      headers: { "Content-Type": "application/json", ...init?.headers },
-    });
-  } catch {
-    throw new Error(
-      "TRACE API is unreachable. Start the backend with `npm run api`.",
-    );
-  }
-
-  const contentType = response.headers.get("content-type") || "";
-  const responseText = await response.text();
-  if (!contentType.includes("application/json") || !responseText.trim()) {
-    if (response.status >= 500) {
-      throw new Error(
-        "TRACE API returned an unexpected response. Check that `npm run api` is running.",
-      );
-    }
-    throw new Error("TRACE API returned an empty or invalid response.");
-  }
-
-  let body: { error?: string };
-  try {
-    body = JSON.parse(responseText) as { error?: string };
-  } catch {
-    throw new Error(
-      "TRACE API returned malformed JSON. Check that `npm run api` is running.",
-    );
-  }
+  const response = await fetch(url, {
+    ...init,
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  const body = await response.json();
   if (!response.ok) throw new Error(body.error || "Something went wrong.");
   return body as T;
 };

@@ -1,2 +1,1 @@
-pymongo>=4.10,<5
-dnspython>=2.6,<3
+# TRACE backend uses only the Python standard library.

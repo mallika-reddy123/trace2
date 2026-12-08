@@ -1,33 +1,45 @@
 # TRACE Architecture
 
-## Render Request Path
+## Request Path
 
 ```text
-Browser
-  -> Render web service (built React/Vite assets + Python HTTP API)
-  -> API selects MongoDB when MONGODB_URI is configured
-  -> Atlas collections: reports, private_details, claims, agent_runs, rate_limits, images
+React/Vite browser
+  -> Vite same-origin proxy
+  -> Python standard-library HTTP API
+  -> SQLite public reports + isolated private details + claim/run records
+  -> optional Gemini image analysis during report submission
 ```
 
-The API binds to Render's `PORT`. `TRACE_REQUIRE_MONGODB=true` makes startup fail rather than silently using ephemeral SQLite when MongoDB is absent. Local development and deterministic tests use SQLite by default. The `MONGODB_URI` is read only from the server process environment.
+The server binds to loopback by default. SQLite and uploads live in `.data/`. Public report serializers explicitly omit private clues, answer verifiers, and DNA. Uploaded image routes check the report's sharing-consent flag before serving bytes.
 
-## Storage Responsibilities
+## Investigation Responsibilities
 
-- `reports` contain public report fields plus a photo-sharing flag.
-- `private_details` isolate distinctive clues, question text, salted answer verifier, and Object DNA.
-- `claims` track verification and handover state.
-- `agent_runs` store privacy-safe execution summaries.
-- `rate_limits` track failed verification windows.
-- `images` hold bounded binary image data; API routes serve it only when the corresponding report opted into photo sharing.
+| Responsibility          | Implementation                            | Output                                                  |
+| ----------------------- | ----------------------------------------- | ------------------------------------------------------- |
+| Supervisor              | `/api/matches` orchestration              | Ranked candidates and abstention state                  |
+| Vision                  | `analyze_image` at report submission      | Structured Object DNA or local fallback                 |
+| Candidate retrieval     | `investigate`                             | Found reports ranked for one lost report                |
+| Evidence analyst        | `rank_candidate`                          | Bounded heuristic score and supporting/missing evidence |
+| Contradiction detective | `rank_candidate` contradiction checks     | Category, time, color, and protected-detail conflicts   |
+| Verification            | `/api/challenge` and `/api/claims`        | Question prompt and private answer validation           |
+| Recovery coordinator    | claim `approve` and `confirm` transitions | Pending review, approved handover, recovered            |
 
-The Mongo adapter creates indexes and uses Atlas persistence. The SQLite adapter mirrors the same operations for local development. The API serializer excludes private fields, but the service has no user authentication or authorization: anyone reaching it can access the public demo endpoints and invoke state-changing workflows.
+These are deterministic functions and explicit API stages, not independent LLM agents. Agent/run summaries are persisted without ownership answers. ADK is not part of this implementation.
 
-## Matching and Recovery
+## Matching and Evaluation
 
-The candidate ranker combines category, color, description, location, time, and protected-detail evidence. Scores are heuristic, bounded values, not probabilities. Hard category and impossible temporal contradictions are capped below the review threshold. A successful answer creates a pending claim; the API workflow requires an approval flag before completion, but there is no authenticated staff identity check. That workflow must not be trusted for real property handovers.
+`backend/engine.py` produces a 0-100 compatibility score from category (22), color (up to 12), description overlap (up to 24), location (13), temporal compatibility (up to 12), and protected detail (27), with penalties for conflicts. Scores are heuristic and are not calibrated probabilities. Hard category and loss-after-discovery contradictions cap the candidate below the 48-point review threshold. A claim additionally requires a successful private answer and later human approval.
 
-Gemini is optional and called server-side only for uploaded photos. Parsed Object DNA is type-checked and bounded. Without a Gemini key, local fallback remains available.
+The lab builds the lost/found pairs from the current seeded fixture, runs both the TRACE scorer and a keyword/category/time/location baseline, and computes metrics from their actual ranks and labels. These numbers measure only the synthetic fixture. Latency is local scoring time for that fixture; Gemini request count is process-local and increases only when configured image analysis is attempted.
 
-## Demo Deployment Boundary
+## Data Separation
 
-The Render Blueprint builds the frontend and serves it with the API on the same origin. It requires `MONGODB_URI`, defaults to synthetic demo records, and exposes `/api/health` with the selected storage mode. MongoDB storage provides persistence, not access control. This deployment is for synthetic demonstration data only. Do not use real personal information until authentication, ownership checks, staff roles, retention controls, and a security review exist.
+- `reports`: public descriptions, category, color, location, timestamps, and photo-consent state.
+- `private_details`: distinctive clues, question, salted PBKDF2 answer verifier, and DNA JSON.
+- `claims`: status only; public responses do not include answer data.
+- `agent_runs`: concise status summaries; never log submitted answers or private clues.
+- `rate_limits`: hashed IP/report keys and attempt windows.
+
+## Deployment Boundary
+
+The app is intended for a local judging/demo environment. It has no authentication, staff roles, CSRF defenses, production database, object-store lifecycle policy, or encrypted-at-rest configuration. Do not expose the HTTP server publicly. A real campus deployment must add identity and authorization before any claim or approval workflow is trusted.
