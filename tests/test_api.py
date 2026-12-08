@@ -31,9 +31,11 @@ class ApiTests(unittest.TestCase):
         cls.data_patch.stop(); cls.upload_patch.stop(); cls.db_patch.stop()
         cls.temp.cleanup()
 
-    def request(self, path, body=None):
+    def request(self, path, body=None, headers=None):
         data = json.dumps(body).encode() if body is not None else None
-        request = Request(self.base + path, data=data, headers={"Content-Type": "application/json"} if data else {})
+        request_headers = {"Content-Type": "application/json"} if data else {}
+        request_headers.update(headers or {})
+        request = Request(self.base + path, data=data, headers=request_headers)
         try:
             with urlopen(request, timeout=3) as response:
                 payload = response.read()
@@ -76,10 +78,53 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(complete["claim"]["status"], "recovered")
 
+    def test_staff_approval_requires_configured_server_token(self):
+        status, response = self.request("/api/claims", {"lostId": "demo-lost-wallet", "foundId": "demo-found-match", "answer": "teal moons"})
+        self.assertEqual(status, 201)
+        claim_id = response["claim"]["id"]
+        with patch.dict(app.os.environ, {"TRACE_STAFF_TOKEN": "test-staff-token"}):
+            status, _ = self.request(f"/api/claims/{claim_id}/approve", {"humanApproval": True})
+            self.assertEqual(status, 403)
+            status, _ = self.request(
+                f"/api/claims/{claim_id}/approve",
+                {"humanApproval": True},
+                {"Authorization": "Bearer test-staff-token"},
+            )
+            self.assertEqual(status, 200)
+
+    def test_nonloopback_bind_requires_staff_token(self):
+        with patch.dict(app.os.environ, {"TRACE_HOST": "0.0.0.0"}, clear=True):
+            with self.assertRaises(RuntimeError):
+                app.configured_address()
+
     def test_invalid_report_is_rejected(self):
         status, response = self.request("/api/reports", {"kind": "lost"})
         self.assertEqual(status, 400)
         self.assertIn("category", response["error"].lower())
+
+    def test_api_rejects_non_json_content_type(self):
+        status, response = self.request(
+            "/api/reports",
+            {"kind": "lost"},
+            {"Content-Type": "text/plain"},
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("application/json", response["error"])
+
+    def test_report_rejects_non_string_image_data(self):
+        report = {"kind": "found", "category": "book", "color": "blue", "description": "Notebook", "location": "Library", "imageData": 7}
+        status, response = self.request("/api/reports", report)
+        self.assertEqual(status, 400)
+        self.assertIn("data URL string", response["error"])
+
+    def test_api_serves_built_frontend_for_single_service_deployment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory)
+            (dist / "index.html").write_text("<main>TRACE frontend</main>", encoding="utf-8")
+            with patch.object(app, "DIST_DIR", dist):
+                status, response = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"TRACE frontend", response)
 
     def test_uploaded_photos_are_private_unless_sharing_is_opted_in(self):
         image = "data:image/png;base64,iVBORw0KGgo="
@@ -105,6 +150,11 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(results, [400, 400, 400, 400, 400, 429])
 
     def test_metrics_use_ranked_candidates_from_the_seeded_fixture(self):
+        with app.database() as db:
+            db.execute(
+                "INSERT INTO reports (id,kind,category,color,description,location,occurred_at,image_public,demo,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                ("user-found-report", "found", "umbrella", "red", "User submitted", "Quad", "2026-12-07T10:00:00+00:00", 0, 0, app.iso_now()),
+            )
         status, response = self.request("/api/metrics")
         self.assertEqual(status, 200)
         self.assertEqual(response["sampleCount"], 30)

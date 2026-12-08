@@ -30,6 +30,12 @@ class MatchingTests(unittest.TestCase):
         result = rank_candidate(self.lost, candidate)
         self.assertTrue(any(x["kind"] == "time" for x in result["contradictory"]))
 
+    def test_naive_and_timezone_aware_timestamps_keep_time_evidence(self):
+        lost = {**self.lost, "occurredAt": "2026-12-07T10:00:00"}
+        found = {**self.found, "occurredAt": "2026-12-07T11:00:00+00:00"}
+        result = rank_candidate(lost, found)
+        self.assertTrue(any(item["kind"] == "time" for item in result["supporting"]))
+
     def test_lost_report_after_find_is_a_hard_contradiction(self):
         candidate = {**self.found, "occurredAt": "2026-12-07T09:00:00+00:00"}
         result = rank_candidate(self.lost, candidate)

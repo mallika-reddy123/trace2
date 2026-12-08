@@ -50,6 +50,10 @@ npm run dev
 
 Open the local URL printed by Vite (normally `http://localhost:5173`). The API binds to `127.0.0.1:8000`; Vite proxies `/api` and `/uploads` to it. SQLite data and uploads are stored under `.data/`, which is ignored by Git. Set `TRACE_DATA_DIR` before starting the API to move that directory.
 
+## Network Deployment and Staff Approval
+
+Loopback development does not need a staff token. Any non-loopback bind requires `TRACE_STAFF_TOKEN`; without it, the API refuses to start. When configured, the recovery desk requires the matching bearer token for staff approval. The browser keeps this key in memory only and sends it only with the approval request. Generate a local value in PowerShell with `$env:TRACE_STAFF_TOKEN = [guid]::NewGuid().ToString("N")`. Never commit the value. The included Render blueprint builds and serves the frontend with the API; its `/tmp` SQLite data is ephemeral and resets when the instance is replaced.
+
 ## Optional Gemini Vision
 
 Set the key only in the API server's environment, never in the browser. In PowerShell, start the API from the same terminal where the variable is set:
@@ -79,7 +83,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the data flow, scoring, and boundarie
 
 ## Security and Limitations
 
-This is a hackathon/local demonstration, not a production lost-property system. The API binds to loopback by default and has no user authentication or role-based staff authorization; the staff approval action is a workflow gate, not proof of staff identity. Do not expose it to a network or use real sensitive personal data. Production deployment needs authenticated claimant/staff identities, authorization on every private operation, encrypted storage and transport, retention controls, abuse monitoring, and a reviewed image-processing pipeline.
+This is a hackathon demonstration, not a production lost-property system. The API binds to loopback by default; non-loopback binding requires a server-side staff token and staff approval checks that token. The shared token is not an individual identity system, and claimant/report creation is not authenticated. Do not use real sensitive personal data. Production deployment needs authenticated claimant/staff identities, authorization on every private operation, encrypted storage and transport, retention controls, abuse monitoring, and a reviewed image-processing pipeline.
 
 Private details are isolated from public report responses, and private photos are not served unless explicitly shared. Local SQLite files are **not encrypted at rest**. Report locations/descriptions are public in this single-user demo. Gemini is an external processor when enabled; obtain consent and review applicable data policies before sending photos.
 

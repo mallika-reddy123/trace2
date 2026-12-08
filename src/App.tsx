@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
   ArrowDownRight,
@@ -152,6 +152,7 @@ function App() {
     mode: string;
     model: string;
     privacy: string;
+    staffApprovalMode: string;
   } | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -162,6 +163,7 @@ function App() {
   const [claimFoundId, setClaimFoundId] = useState("");
   const [question, setQuestion] = useState("");
   const [answer, setAnswer] = useState("");
+  const [staffToken, setStaffToken] = useState("");
   const [mobileMenu, setMobileMenu] = useState(false);
   const [query, setQuery] = useState("");
 
@@ -171,7 +173,12 @@ function App() {
         "/api/dashboard",
       ),
       api<Metrics>("/api/metrics"),
-      api<{ mode: string; model: string; privacy: string }>("/api/config"),
+      api<{
+        mode: string;
+        model: string;
+        privacy: string;
+        staffApprovalMode: string;
+      }>("/api/config"),
     ]);
     setReports(dashboard.reports);
     setClaims(dashboard.claims);
@@ -291,6 +298,10 @@ function App() {
     try {
       await api(`/api/claims/${claim.id}/${action}`, {
         method: "POST",
+        headers:
+          action === "approve" && staffToken
+            ? { Authorization: `Bearer ${staffToken}` }
+            : undefined,
         body: JSON.stringify(
           action === "approve" ? { humanApproval: true } : {},
         ),
@@ -300,6 +311,7 @@ function App() {
           ? "Staff approval recorded. Handover is ready."
           : "Recovery confirmed by both parties.",
       );
+      if (action === "approve") setStaffToken("");
       await refresh();
     } catch (reason) {
       setError((reason as Error).message);
@@ -502,6 +514,9 @@ function App() {
               submit={submitClaim}
               onAdvance={advanceClaim}
               busy={busy}
+              staffApprovalMode={config?.staffApprovalMode || "loopback-only"}
+              staffToken={staffToken}
+              setStaffToken={setStaffToken}
             />
           )}
         </div>
@@ -1674,7 +1689,12 @@ function SettingsPage({
   config,
   metrics,
 }: {
-  config: { mode: string; model: string; privacy: string } | null;
+  config: {
+    mode: string;
+    model: string;
+    privacy: string;
+    staffApprovalMode: string;
+  } | null;
   metrics: Metrics | null;
 }) {
   return (
@@ -1689,8 +1709,8 @@ function SettingsPage({
             Honest by design<span className="heading-comma">.</span>
           </h1>
           <p>
-            Current configuration, visible at a glance. No secrets live in the
-            browser.
+            Current configuration, visible at a glance. Service credentials stay
+            server-side; staff keys are transient.
           </p>
         </div>
       </div>
@@ -1771,6 +1791,14 @@ function SettingsPage({
             <span>Claim rate limit</span>
             <strong>5 attempts / 15 minutes</strong>
           </div>
+          <div className="settings-detail">
+            <span>Staff approval</span>
+            <strong>
+              {config?.staffApprovalMode === "token-required"
+                ? "Bearer token required"
+                : "Loopback-only demo"}
+            </strong>
+          </div>
         </section>
       </div>
     </>
@@ -1788,6 +1816,9 @@ function RecoveryPage({
   submit,
   onAdvance,
   busy,
+  staffApprovalMode,
+  staffToken,
+  setStaffToken,
 }: {
   claims: Claim[];
   reports: Report[];
@@ -1799,6 +1830,9 @@ function RecoveryPage({
   submit: (event: FormEvent) => void;
   onAdvance: (claim: Claim, action: "approve" | "confirm") => void;
   busy: boolean;
+  staffApprovalMode: string;
+  staffToken: string;
+  setStaffToken: (value: string) => void;
 }) {
   const activeClaim = claims.find((claim) => claim.status !== "recovered");
   const getReport = (id: string) => reports.find((report) => report.id === id);
@@ -1923,13 +1957,34 @@ function RecoveryPage({
             </span>
           </div>
           {activeClaim.status === "pending_human_review" && (
-            <button
-              className="primary-button"
-              onClick={() => onAdvance(activeClaim, "approve")}
-              disabled={busy}
-            >
-              <BadgeCheck size={15} /> Record staff approval
-            </button>
+            <div className="staff-approval-controls">
+              {staffApprovalMode === "token-required" && (
+                <label className="staff-token-field">
+                  Staff authorization token
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={staffToken}
+                    onChange={(event) => setStaffToken(event.target.value)}
+                    maxLength={512}
+                    aria-describedby="staff-token-help"
+                  />
+                  <small id="staff-token-help">
+                    Sent only with this approval request and kept in memory.
+                  </small>
+                </label>
+              )}
+              <button
+                className="primary-button"
+                onClick={() => onAdvance(activeClaim, "approve")}
+                disabled={
+                  busy ||
+                  (staffApprovalMode === "token-required" && !staffToken.trim())
+                }
+              >
+                <BadgeCheck size={15} /> Record staff approval
+              </button>
+            </div>
           )}
           {activeClaim.status === "ready_for_handover" && (
             <button
@@ -1991,6 +2046,10 @@ function ReportModal({
   onClose: () => void;
   onCreated: (message: string, report: Report) => void | Promise<void>;
 }) {
+  const dialogRef = useRef<HTMLElement>(null);
+  const categoryRef = useRef<HTMLInputElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   const [form, setForm] = useState<ReportForm>({
     kind: initialKind,
     category: "",
@@ -2006,6 +2065,42 @@ function ReportModal({
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    categoryRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !dialog) return;
+      const focusable = dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      );
+      const first = focusable.item(0);
+      const last = focusable.item(focusable.length - 1);
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last?.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = previousOverflow;
+      previouslyFocused?.focus();
+    };
+  }, []);
   const update = (key: keyof ReportForm, value: string) =>
     setForm((current) => ({ ...current, [key]: value }));
   const upload = async (file?: File) => {
@@ -2081,10 +2176,12 @@ function ReportModal({
       }}
     >
       <section
+        ref={dialogRef}
         className="report-modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="report-title"
+        tabIndex={-1}
       >
         <div className="modal-heading">
           <div>
@@ -2103,13 +2200,17 @@ function ReportModal({
         </div>
         <div className="kind-toggle" role="group" aria-label="Report type">
           <button
+            type="button"
             className={form.kind === "lost" ? "selected" : ""}
+            aria-pressed={form.kind === "lost"}
             onClick={() => update("kind", "lost")}
           >
             − I lost it
           </button>
           <button
+            type="button"
             className={form.kind === "found" ? "selected" : ""}
+            aria-pressed={form.kind === "found"}
             onClick={() => update("kind", "found")}
           >
             + I found it
@@ -2120,6 +2221,7 @@ function ReportModal({
             <label>
               Object category
               <input
+                ref={categoryRef}
                 required
                 maxLength={50}
                 value={form.category}

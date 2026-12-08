@@ -10,11 +10,7 @@ services:
         value: 3.13.1
       - key: TRACE_HOST
         value: 0.0.0.0
-      - key: TRACE_REQUIRE_MONGODB
-        value: "true"
-      - key: TRACE_ENABLE_DEMO
-        value: "true"
-      - key: MONGODB_DATABASE
-        value: trace
-      - key: MONGODB_URI
+      - key: TRACE_DATA_DIR
+        value: /tmp/trace-data
+      - key: TRACE_STAFF_TOKEN
         sync: false

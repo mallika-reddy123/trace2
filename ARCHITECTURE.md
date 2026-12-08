@@ -42,4 +42,4 @@ The lab builds the lost/found pairs from the current seeded fixture, runs both t
 
 ## Deployment Boundary
 
-The app is intended for a local judging/demo environment. It has no authentication, staff roles, CSRF defenses, production database, object-store lifecycle policy, or encrypted-at-rest configuration. Do not expose the HTTP server publicly. A real campus deployment must add identity and authorization before any claim or approval workflow is trusted.
+Loopback demo mode permits local staff approval. Any non-loopback bind requires `TRACE_STAFF_TOKEN`, and approval requests must include its bearer value; the token is never returned by configuration endpoints or written to agent logs. This is a shared-key gate, not individual staff identity. Claimant/report creation remains unauthenticated, and SQLite has no encrypted-at-rest or lifecycle controls. A real campus deployment still needs identity, role-based authorization, CSRF review, durable storage, retention policy, and security monitoring.

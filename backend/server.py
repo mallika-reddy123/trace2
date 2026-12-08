@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import mimetypes
 import os
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
@@ -27,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get("TRACE_DATA_DIR", ROOT / ".data"))
 UPLOAD_DIR = DATA_DIR / "uploads"
 DB_PATH = DATA_DIR / "trace.sqlite3"
+DIST_DIR = ROOT / "dist"
 MAX_BODY = 3 * 1024 * 1024
 MAX_IMAGE = 2 * 1024 * 1024
 DB_LOCK = threading.RLock()
@@ -56,6 +58,17 @@ def database():
 
 def iso_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def configured_address():
+    host = os.environ.get("TRACE_HOST", "127.0.0.1").strip()
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.casefold() == "localhost"
+    if not loopback and not os.environ.get("TRACE_STAFF_TOKEN", "").strip():
+        raise RuntimeError("TRACE_STAFF_TOKEN is required when binding beyond loopback.")
+    return host, int(os.environ.get("TRACE_PORT", os.environ.get("PORT", "8000")))
 
 
 def _answer_hash(value):
@@ -241,7 +254,12 @@ def metrics(db):
     started = perf_counter()
     pairs = []
     cases = [("demo-lost-wallet", "demo-found-match"), ("demo-lost-book", "demo-found-book"), ("demo-lost-bottle", None), ("demo-lost-id", "demo-found-id"), ("demo-lost-bag", "demo-found-bag")]
-    found_items = reports(db, "found")
+    found_items = [
+        row_public(row)
+        for row in db.execute(
+            "SELECT * FROM reports WHERE kind='found' AND demo=1 ORDER BY created_at DESC"
+        )
+    ]
     for case_index, (lost_id, expected_id) in enumerate(cases, start=1):
         lost = get_report(db, lost_id)
         if lost:
@@ -270,8 +288,10 @@ def metrics(db):
 
 
 def _read_image(data_url):
-    if not data_url:
+    if data_url is None or data_url == "":
         return None, None
+    if not isinstance(data_url, str):
+        raise ValueError("Image upload must be a data URL string.")
     match = re.fullmatch(r"data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\r\n]+)", data_url)
     if not match:
         raise ValueError("Upload a PNG, JPEG, or WebP image.")
@@ -291,7 +311,8 @@ def _read_image(data_url):
 class Handler(BaseHTTPRequestHandler):
     server_version = "TRACE/1.0"
 
-    def log_message(self, fmt, *args):
+    def log_message(self, _fmt, *args):
+        del _fmt
         # Do not log request bodies, clues, answers, or query parameters.
         print(f"{self.address_string()} {self.command} {self.path.split('?')[0]} {args[1] if len(args) > 1 else ''}")
 
@@ -303,17 +324,25 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         self.end_headers()
         self.wfile.write(payload)
 
     def body_json(self):
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Content-Type must be application/json.")
         try:
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise ValueError("Invalid request size")
         if size <= 0 or size > MAX_BODY:
             raise ValueError("Request must be smaller than 3 MB")
-        data = json.loads(self.rfile.read(size))
+        try:
+            data = json.loads(self.rfile.read(size))
+        except RecursionError as exc:
+            raise ValueError("JSON request body is too deeply nested.") from exc
         if not isinstance(data, dict):
             raise ValueError("Expected a JSON object")
         return data
@@ -333,11 +362,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
                 return
             self.send_json(404, {"error": "Not found"})
+            return
+        if parsed.path != "/api" and not parsed.path.startswith("/api/"):
+            self.serve_static(parsed.path)
             return
         with DB_LOCK, database() as db:
             if parsed.path == "/api/health":
@@ -363,11 +397,39 @@ class Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/metrics":
                 value = metrics(db)
             elif parsed.path == "/api/config":
-                value = {"mode": "gemini" if os.environ.get("GEMINI_API_KEY") else "local-demo", "model": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), "privacy": "Private details are isolated in SQLite and never returned by report endpoints."}
+                value = {"mode": "gemini" if os.environ.get("GEMINI_API_KEY") else "local-demo", "model": os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"), "privacy": "Private details are isolated in SQLite and never returned by report endpoints.", "staffApprovalMode": "token-required" if os.environ.get("TRACE_STAFF_TOKEN") else "loopback-only"}
             else:
                 self.send_json(404, {"error": "Not found"})
                 return
         self.send_json(200, value)
+
+    def serve_static(self, pathname):
+        root = DIST_DIR.resolve()
+        target = (root / unquote(pathname).lstrip("/")).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            self.send_json(404, {"error": "Not found"})
+            return
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.is_file():
+            target = root / "index.html"
+        if not target.is_file():
+            self.send_json(404, {"error": "Frontend build not found"})
+            return
+        content = target.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'")
+        self.send_header("Cache-Control", "no-cache" if target.name == "index.html" else "public, max-age=31536000, immutable")
+        self.end_headers()
+        self.wfile.write(content)
 
     def do_POST(self):
         try:
@@ -382,6 +444,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 match = re.fullmatch(r"/api/claims/([a-f0-9-]+)/(approve|confirm)", self.path)
                 if match:
+                    if match.group(2) == "approve" and not self.authorized_staff():
+                        self.send_json(403, {"error": "Staff authorization is required to approve this handover."})
+                        return
                     self.send_json(200, self.update_claim(db, match.group(1), match.group(2), data))
                     return
             self.send_json(404, {"error": "Not found"})
@@ -395,15 +460,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def create_report(self, db, data):
         kind = data.get("kind")
-        category = str(data.get("category", "")).strip().lower()
-        description = str(data.get("description", "")).strip()
-        location = str(data.get("location", "")).strip()
-        color = str(data.get("color", "")).strip().lower()
+        raw_fields = [data.get(key, "") for key in ("category", "description", "location", "color")]
+        if not isinstance(kind, str) or not all(isinstance(value, str) for value in raw_fields):
+            raise ValueError("Report fields must be text.")
+        category, description, location, color = (value.strip() for value in raw_fields)
+        category = category.lower()
+        color = color.lower()
         if kind not in ("lost", "found") or not category or len(category) > 50:
             raise ValueError("Choose a valid report type and category.")
         if not description or len(description) > 500 or not location or len(location) > 120 or len(color) > 40:
             raise ValueError("Add a description (max 500 characters), color, and location (max 120 characters).")
-        when = str(data.get("occurredAt", iso_now()))[:40]
+        raw_when = data.get("occurredAt", iso_now())
+        if not isinstance(raw_when, str):
+            raise ValueError("Provide a valid date and time.")
+        when = raw_when[:40]
         try:
             datetime.fromisoformat(when.replace("Z", "+00:00"))
         except ValueError as exc:
@@ -411,9 +481,13 @@ class Handler(BaseHTTPRequestHandler):
         details = data.get("privateDetails") or {}
         if not isinstance(details, dict):
             raise ValueError("Private details must be an object.")
-        distinctive = str(details.get("distinctive", "")).strip()[:300]
-        question = str(details.get("question", "")).strip()[:200]
-        answer = str(details.get("answer", "")).strip()[:200]
+        private_values = [details.get(key, "") for key in ("distinctive", "question", "answer")]
+        if not all(isinstance(value, str) for value in private_values):
+            raise ValueError("Private ownership fields must be text.")
+        distinctive, question, answer = (value.strip() for value in private_values)
+        distinctive = distinctive[:300]
+        question = question[:200]
+        answer = answer[:200]
         if kind == "lost" and (len(distinctive) < 3 or len(question) < 8 or len(answer) < 2):
             raise ValueError("Lost reports need a private identifying detail, question, and answer.")
         mime, image = _read_image(data.get("imageData"))
@@ -433,8 +507,10 @@ class Handler(BaseHTTPRequestHandler):
         return {"report": get_report(db, rid), "dna": dna, "privacy": "Ownership clues and verification answers are not included in this response."}
 
     def create_claim(self, db, data):
-        lost_id, found_id = str(data.get("lostId", "")), str(data.get("foundId", ""))
-        answer = str(data.get("answer", "")).strip()
+        lost_id, found_id, answer = (data.get(key, "") for key in ("lostId", "foundId", "answer"))
+        if not all(isinstance(value, str) for value in (lost_id, found_id, answer)):
+            raise ValueError("Claim fields must be text.")
+        answer = answer.strip()
         lost, found = get_report(db, lost_id), get_report(db, found_id)
         if not lost or lost["kind"] != "lost" or not found or found["kind"] != "found":
             raise ValueError("Choose a valid lost report and found item.")
@@ -462,6 +538,19 @@ class Handler(BaseHTTPRequestHandler):
     def add_agent(self, db, name, status, summary):
         db.execute("INSERT INTO agent_runs(agent,status,summary,created_at) VALUES (?,?,?,?)", (name, status, summary, iso_now()))
 
+    def authorized_staff(self):
+        staff_token = os.environ.get("TRACE_STAFF_TOKEN", "").strip()
+        if staff_token:
+            provided = self.headers.get("Authorization", "")
+            return hmac.compare_digest(provided, f"Bearer {staff_token}")
+        try:
+            return (
+                ipaddress.ip_address(self.client_address[0]).is_loopback
+                and ipaddress.ip_address(self.server.server_address[0]).is_loopback
+            )
+        except ValueError:
+            return False
+
     def update_claim(self, db, claim_id, action, data):
         claim = db.execute("SELECT * FROM claims WHERE id=?", (claim_id,)).fetchone()
         if not claim:
@@ -484,7 +573,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
-    address = (os.environ.get("TRACE_HOST", "127.0.0.1"), int(os.environ.get("TRACE_PORT", "8000")))
+    address = configured_address()
     server = ThreadingHTTPServer(address, Handler)
     print(f"TRACE API ready at http://{address[0]}:{address[1]} ({'Gemini enabled' if os.environ.get('GEMINI_API_KEY') else 'local demo'})")
     try:

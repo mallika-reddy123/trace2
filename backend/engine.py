@@ -1,6 +1,6 @@
 """Deterministic, explainable candidate ranking used by TRACE's local mode."""
 
-from datetime import datetime
+from datetime import datetime, timezone
 import re
 
 
@@ -14,17 +14,21 @@ def _overlap(left, right):
 
 
 def _hours_apart(left, right):
-    try:
-        return abs((datetime.fromisoformat(left) - datetime.fromisoformat(right)).total_seconds()) / 3600
-    except (TypeError, ValueError):
+    left_time = _parse_time(left)
+    right_time = _parse_time(right)
+    if left_time is None or right_time is None:
         return None
+    return abs((left_time - right_time).total_seconds()) / 3600
 
 
 def _parse_time(value):
     try:
-        return datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def rank_candidate(lost, found, lost_private=None, found_private=None):
